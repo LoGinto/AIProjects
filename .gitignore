@@ -1,0 +1,79 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+secrets/
+credentials/
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.settings/
+
+# OS files (Linux)
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp
+*~
+
+# Logs & databases
+*.log
+*.sqlite3
+*.db
+
+# Model / AI related
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+models/
+checkpoints/
+wandb/
+runs/
+mlruns/
+.cache/
+
+# Project specific
+candidates/
+*.pdf
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Ollama / local LLM temp
+ollama/

@@ -1,0 +1,46 @@
+Job Title: Junior Machine Learning Engineer
+
+Company: NovaTech AI Solutions
+
+Location: Remote (preferably based in Europe or Central Asia)
+
+Employment Type: Full-time
+
+About the Role:
+We are looking for a motivated Junior Machine Learning Engineer to join our growing AI team. You will work on building, training, and deploying machine learning models that power our products in natural language processing and computer vision. This is an excellent opportunity for someone early in their career who wants hands-on experience with modern ML stacks and real-world production systems.
+
+Responsibilities:
+- Assist in data collection, cleaning, and preprocessing for ML pipelines
+- Train and fine-tune models using frameworks such as PyTorch or TensorFlow
+- Experiment with different architectures and hyperparameters
+- Help deploy models into production environments (REST APIs, batch jobs)
+- Collaborate with senior engineers on model evaluation and monitoring
+- Write clean, documented code and contribute to internal ML tooling
+- Stay up to date with recent research in LLMs and applied machine learning
+
+Required Qualifications:
+- Bachelor’s degree in Computer Science, Data Science, Mathematics, or a related field (or equivalent practical experience)
+- Solid understanding of Python programming
+- Basic knowledge of machine learning concepts (supervised/unsupervised learning, overfitting, evaluation metrics)
+- Familiarity with at least one deep learning framework (PyTorch preferred, TensorFlow acceptable)
+- Experience with data manipulation libraries (pandas, NumPy)
+- Ability to work with Git and basic Linux command line
+- Good communication skills in English
+- Strong desire to learn and grow in the ML field
+
+Preferred Qualifications:
+- Internship or personal projects involving NLP or computer vision
+- Experience with Hugging Face Transformers or similar libraries
+- Knowledge of basic MLOps concepts (Docker, model serving)
+- Understanding of LLMs, prompt engineering, or fine-tuning techniques
+- Contributions to open-source projects or a strong GitHub portfolio
+- Familiarity with cloud platforms (AWS, GCP, or Azure)
+
+What We Offer:
+- Competitive junior-level salary + performance bonus
+- Fully remote work with flexible hours
+- Mentorship from senior ML engineers
+- Learning budget for courses and conferences
+- Opportunity to work on real production AI systems from day one
+
+To apply, please send your resume (PDF preferred) and a short cover letter explaining why you are interested in this role.
