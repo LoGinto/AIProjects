@@ -1,4 +1,5 @@
 import os
+import platform
 import tempfile
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def process_meeting(file_path, asr_model, summary_label, api_key,
         fallback_notes.append(msg)
         gr.Warning(msg)
 
-    progress(0.15, desc=f"Transcribing with {resolved_asr_model} (can take a while)...")
+    progress(0.15, desc=f"Transcribing with {resolved_asr_model} -- first run downloads the model; progress prints in the console")
     # build_transcript handles ASR + (optionally) speaker identification. It
     # tries acoustic diarization first, then falls back to a ChatGPT guess if an
     # OpenAI key is available, then to a plain transcript -- reporting via warn.
@@ -90,7 +91,7 @@ def process_meeting(file_path, asr_model, summary_label, api_key,
         hf_token=hf_token, openai_api_key=api_key, warn=warn,
     )
 
-    progress(0.75, desc=f"Summarizing with {summary_model}...")
+    progress(0.75, desc=f"Summarizing with {summary_model} -- first run downloads the model; progress prints in the console")
     summary = summarize(transcript, model_name=summary_model, provider=provider,
                         api_key=api_key, has_speakers=has_speakers, warn=warn)
 
@@ -220,20 +221,37 @@ def build_app():
     return demo
 
 
+def _model_cache_dir() -> str:
+    """Where Hugging Face puts downloaded weights (same layout on every OS)."""
+    return os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+
+
 def _print_env_var_status():
-    """Prints, at startup, whether each optional env var was picked up (masked).
-    Purely a diagnostic so 'I set it but it's not working' has an immediate answer
-    instead of a guessing game."""
+    """Prints, at startup, whether each optional env var was picked up (masked),
+    plus the first-run notes people otherwise mistake for a hang. Purely a
+    diagnostic so 'I set it but it's not working' has an immediate answer instead
+    of a guessing game."""
     def status(name):
         val = (os.environ.get(name) or "").strip()
         return f"{val[:7]}..." if val else "not set"
 
     print("--- Meeting Summarizer: environment check ---")
+    print(f"  Python          : {platform.python_version()} on {platform.system()}")
     print(f"  HF_READ_TOKEN   : {status('HF_READ_TOKEN')}")
     print(f"  OPENAI_API_KEY  : {status('OPENAI_API_KEY')}")
     print("  (Both are optional -- the app still works without them. If you expect")
     print("   one to be set here and it says 'not set', it wasn't exported in THIS")
     print("   terminal session before launching, or a new terminal was opened since.)")
+    print()
+    print("  Models download themselves on first use (~1-4 GB depending on your")
+    print(f"  picks), into {_model_cache_dir()}")
+    print("  There is no separate 'pull' step -- but the FIRST run can look frozen")
+    print("  while it downloads. Download progress prints HERE, not in the browser.")
+    if platform.system() == "Windows":
+        print()
+        print("  Windows note: a Hugging Face warning about symlinks is harmless --")
+        print("  the cache just copies files instead (roughly 2x disk). To silence it,")
+        print("  enable Settings > System > For developers > Developer Mode.")
     print("----------------------------------------------")
 
 

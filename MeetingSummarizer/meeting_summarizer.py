@@ -13,6 +13,9 @@ from typing import Callable, List, Optional, Tuple
 DEFAULT_LLM_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DIARIZATION_MODEL = "pyannote/speaker-diarization-3.1"
+# Pulled in by the pipeline above rather than loaded directly, but gated on its
+# own, so it needs its own terms acceptance -- named here for the error message.
+SEGMENTATION_MODEL = "pyannote/segmentation-3.0"
 # Contextual (text-only) speaker guessing can over-split on rapid back-and-forth
 # dialogue -- if it reports more speakers than this, treat the guess as broken
 # rather than shipping something like "[Speaker 47]".
@@ -22,8 +25,43 @@ MAX_PLAUSIBLE_SPEAKERS = 12
 # --------------------------------------------------------------------------- #
 # Audio extraction
 # --------------------------------------------------------------------------- #
-def convert_to_wav(input_path: str, output_path: str, sample_rate: int = 16000) -> str:
-    print(f"[1/3] Extracting audio -> {output_path}")
+def _decode_audio_pyav(input_path: str, output_path: str, sample_rate: int) -> str:
+    """Decode any container to mono PCM WAV using PyAV.
+
+    PyAV bundles its own FFmpeg libraries, so this path needs nothing installed
+    on the system -- which is the point: a bare `ffmpeg` subprocess works on a
+    typical Linux box and dies with "[WinError 2] The system cannot find the
+    file specified" on a clean Windows one.
+    """
+    import av
+    import numpy as np
+    import soundfile as sf
+
+    with av.open(input_path) as container:
+        if not container.streams.audio:
+            raise RuntimeError("the file has no audio stream")
+        stream = container.streams.audio[0]
+        stream.thread_type = "AUTO"
+
+        # Down to the mono 16 kHz PCM that both Whisper and pyannote expect.
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+        blocks = []
+        for frame in container.decode(stream):
+            for chunk in resampler.resample(frame):
+                blocks.append(chunk.to_ndarray().reshape(-1))
+        for chunk in resampler.resample(None):  # flush the resampler's tail
+            blocks.append(chunk.to_ndarray().reshape(-1))
+
+    if not blocks:
+        raise RuntimeError("decoded 0 audio frames")
+
+    sf.write(output_path, np.concatenate(blocks), sample_rate, subtype="PCM_16")
+    return output_path
+
+
+def _decode_audio_ffmpeg(input_path: str, output_path: str, sample_rate: int) -> str:
+    """Decode via a system `ffmpeg` binary -- the fallback for the rare container
+    PyAV's bundled FFmpeg build can't open."""
     cmd = [
         "ffmpeg", "-y",
         "-i", input_path,
@@ -32,10 +70,30 @@ def convert_to_wav(input_path: str, output_path: str, sample_rate: int = 16000) 
         "-vn",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise RuntimeError(
+            "PyAV could not decode this file and no system ffmpeg was found on PATH. "
+            "Install ffmpeg -- Windows: 'winget install Gyan.FFmpeg', Debian/Ubuntu: "
+            "'sudo apt install ffmpeg', macOS: 'brew install ffmpeg' -- then retry."
+        ) from None
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg failed:\n{result.stderr}")
     return output_path
+
+
+def convert_to_wav(input_path: str, output_path: str, sample_rate: int = 16000) -> str:
+    print(f"[1/3] Extracting audio -> {output_path}")
+    if not os.path.exists(input_path):
+        raise RuntimeError(f"File not found: {input_path}")
+
+    try:
+        return _decode_audio_pyav(input_path, output_path, sample_rate)
+    except Exception as e:
+        print(f"    PyAV could not decode this file ({type(e).__name__}: {e}) "
+              "-- falling back to a system ffmpeg.")
+        return _decode_audio_ffmpeg(input_path, output_path, sample_rate)
 
 
 # --------------------------------------------------------------------------- #
@@ -142,14 +200,56 @@ def transcribe_segments(wav_path: str, model_name: str = "large-v3", force_cpu: 
 # --------------------------------------------------------------------------- #
 # Speaker diarization (pyannote.audio, optional)
 # --------------------------------------------------------------------------- #
+def _read_waveform(wav_path: str):
+    """Read a WAV off disk into the in-memory form pyannote accepts:
+    (waveform tensor shaped [channel, time], sample_rate).
+
+    Handing the pipeline a waveform instead of a path keeps pyannote 4.x off
+    torchcodec, which decodes through FFmpeg *shared libraries* -- on Windows it
+    only finds those if avcodec-*.dll and friends sit next to ffmpeg.exe, so the
+    usual static ffmpeg build (winget, chocolatey) fails the DLL probe even
+    though `ffmpeg -version` works. We already have the WAV, so we just read it.
+    """
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    data, sample_rate = sf.read(wav_path, dtype="float32", always_2d=True)
+    # soundfile returns (time, channel); pyannote wants (channel, time).
+    return torch.from_numpy(np.ascontiguousarray(data.T)), sample_rate
+
+
 def diarize(wav_path: str, hf_token: str) -> List[dict]:
     """Run speaker diarization and return raw segments:
     [{"start": float, "end": float, "speaker": "SPEAKER_00"}, ...]
 
-    Requires a Hugging Face token with access to the gated model
-    'pyannote/speaker-diarization-3.1' (free -- accept the terms once at
-    https://huggingface.co/pyannote/speaker-diarization-3.1).
+    Requires a Hugging Face token whose account has accepted the terms on BOTH
+    gated repos this needs (free, one click each):
+      https://huggingface.co/pyannote/speaker-diarization-3.1
+      https://huggingface.co/pyannote/segmentation-3.0
+    Accepting only the first still fails, on the second.
     """
+    # The `token=` argument below only authenticates the pipeline repo itself.
+    # speaker-diarization-3.1 is a recipe that then pulls segmentation-3.0 and
+    # an embedding model through their own from_pretrained calls, and pyannote
+    # does not thread the token down into those -- they go out unauthenticated
+    # and a gated sub-model answers 401. huggingface_hub falls back to the
+    # ambient HF_TOKEN for those calls, so publish it into the environment for
+    # the duration of the load.
+    prev_hf_token = os.environ.get("HF_TOKEN")
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
+
+    try:
+        return _diarize_inner(wav_path, hf_token)
+    finally:
+        if prev_hf_token is None:
+            os.environ.pop("HF_TOKEN", None)
+        else:
+            os.environ["HF_TOKEN"] = prev_hf_token
+
+
+def _diarize_inner(wav_path: str, hf_token: str) -> List[dict]:
     from pyannote.audio import Pipeline
 
     # pyannote/huggingface_hub renamed this kwarg: newer versions want `token=`,
@@ -176,7 +276,8 @@ def diarize(wav_path: str, hf_token: str) -> List[dict]:
     except Exception:
         pass  # fine to run diarization on CPU too, just slower
 
-    diarization = pipeline(wav_path)
+    waveform, sample_rate = _read_waveform(wav_path)
+    diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate})
     return [
         {"start": turn.start, "end": turn.end, "speaker": speaker}
         for turn, _, speaker in diarization.itertracks(yield_label=True)
@@ -348,6 +449,15 @@ def label_speakers_llm(transcript: str, model_name: str = DEFAULT_LLM_MODEL) -> 
 
     labeled = "\n".join(labeled_parts).strip()
     num_speakers = len(set(re.findall(r"\[Speaker (\d+)\]", labeled)))
+
+    # Drop the model before returning. Refcounting would free it at return
+    # anyway, but the summarizer loads a second copy of the *same* model moments
+    # later, and from_pretrained peaks at roughly twice a model's size while
+    # materializing weights. Releasing here keeps that peak from landing on top
+    # of a model we are already done with.
+    del tokenizer, model
+    _reclaim_memory(device)
+
     return labeled, max(num_speakers, 1)
 
 
@@ -429,7 +539,8 @@ def build_transcript(
         except Exception as e:
             warn(f"Acoustic speaker identification failed ({type(e).__name__}: {e}) -- "
                  "falling back to guessing speakers from the transcript. (To enable "
-                 f"acoustic ID, accept the terms at huggingface.co/{DIARIZATION_MODEL}.)")
+                 f"acoustic ID, accept the terms at huggingface.co/{DIARIZATION_MODEL} "
+                 f"AND huggingface.co/{SEGMENTATION_MODEL} -- both are gated separately.)")
     else:
         warn("No Hugging Face token for acoustic speaker identification -- "
              "guessing speakers from the transcript instead.")
@@ -561,9 +672,14 @@ def _prompts_for(has_speakers: bool):
 def _load_llm(model_name: str, force_cpu: bool = False):
     """Load an instruction-tuned causal LM.
 
-    Tries GPU (float16) when available, falls back to CPU (float32) if the
+    Tries GPU (float16) when available, falls back to CPU (bfloat16) if the
     weights don't fit in VRAM -- a small GPU can't hold a multi-billion-param
     model, so CPU is the expected path there.
+
+    That fallback is bfloat16 rather than float32 because float32 doubles the
+    resident size (~6GB for a 1.5B model) and the OOM killer takes the process
+    out on a modest box. bfloat16 keeps float32's exponent range, so the
+    narrower mantissa costs a little precision but risks no overflow.
     """
     import torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -573,7 +689,7 @@ def _load_llm(model_name: str, force_cpu: bool = False):
     want_gpu = torch.cuda.is_available() and not force_cpu
     if want_gpu:
         try:
-            model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float16)
+            model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float16)
             model.to("cuda")
             model.eval()
             return tokenizer, model, "cuda"
@@ -581,10 +697,25 @@ def _load_llm(model_name: str, force_cpu: bool = False):
             print("    Summarizer didn't fit in VRAM at load -- loading on CPU (slower).")
             torch.cuda.empty_cache()
 
-    model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16)
     model.to("cpu")
     model.eval()
     return tokenizer, model, "cpu"
+
+
+def _reclaim_memory(device: str) -> None:
+    """Return freed model memory to the allocator now, not at the next GC pass.
+
+    Call this *after* the caller has deleted its own references to the model --
+    passing the model in wouldn't help, since deleting a parameter here leaves
+    the caller's reference alive and the weights allocated.
+    """
+    import gc
+
+    gc.collect()
+    if device == "cuda":
+        import torch
+        torch.cuda.empty_cache()
 
 
 def _llm_generate(tokenizer, model, device, system: str, user: str, max_new_tokens: int) -> str:

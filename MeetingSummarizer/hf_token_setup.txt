@@ -1,0 +1,24 @@
+# Meeting Summarizer -- set the Hugging Face read token (Linux / bash)
+# Replace the placeholder between the quotes with your token, then run these.
+# A read-scope token is enough: it is only used to download the gated model
+# pyannote/speaker-diarization-3.1 (accept its terms once on huggingface.co).
+
+# Accept terms on BOTH gated repos first:
+#   https://hf.co/pyannote/speaker-diarization-3.1
+#   https://hf.co/pyannote/segmentation-3.0
+
+# 1. Set it in the current shell
+export HF_READ_TOKEN='hf_REPLACE_ME'
+
+# 2. Persist it for future shells
+echo "export HF_READ_TOKEN='hf_REPLACE_ME'" >> ~/.bashrc
+
+# 3. Verify -- startup check should print "HF_READ_TOKEN : set"
+cd ~/Documents/AIProjects/MyAIProjects/MeetingSummarizer && venv/bin/python app.py
+
+# --- When rotating to a new token, drop the old line first ---
+sed -i '/^export HF_READ_TOKEN=/d' ~/.bashrc
+
+# --- Optional: silences the "unauthenticated requests to the HF Hub" warning ---
+# huggingface_hub reads HF_TOKEN, not HF_READ_TOKEN.
+export HF_TOKEN="$HF_READ_TOKEN"

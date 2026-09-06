@@ -1,8 +1,32 @@
-torch
-transformers
-accelerate
-soundfile
-gradio
-faster-whisper
-openai
-pyannote.audio
+# Pinned to the set verified working on 2026-08-30 (Linux, Python 3.12.3).
+# Every pin below also ships a win_amd64 wheel for Python 3.12/3.13, so a plain
+# `pip install -r requirements.txt` works on Windows too -- no compiler, no
+# system ffmpeg, no conda.
+#
+# Why pin at all: torch, torchaudio and torchcodec are compiled against each
+# other. Unpinned, a fresh install can pick up a newer torch than torchcodec was
+# built for and blow up at import with an ABI error -- the classic "but it works
+# on my machine", where the only real difference is the install date.
+#
+# GPU: on Linux these wheels bundle CUDA. On Windows, PyPI's torch is CPU-only;
+# for CUDA there, install torch/torchaudio first from the CUDA index shown on
+# pytorch.org (e.g. https://download.pytorch.org/whl/cu130) at the versions
+# below, then run this file. Transcription is pinned to CPU regardless (see the
+# force_cpu note in build_transcript), so a GPU only accelerates diarization and
+# the local summarizer.
+
+torch==2.13.0
+torchaudio==2.11.0        # pyannote.audio uses it for resampling
+torchcodec==0.16.0        # pyannote.audio dependency; must match the torch build
+transformers==5.16.1
+accelerate==1.14.0
+numpy==2.5.2              # ABI-coupled to torch and ctranslate2
+
+faster-whisper==1.2.1
+ctranslate2==4.8.1        # faster-whisper's backend; wheels are Python-version specific
+av==18.1.0                # bundles FFmpeg -- powers audio extraction, no system ffmpeg
+soundfile==0.14.0
+
+pyannote.audio==4.0.7
+gradio==6.26.0
+openai==3.6.0
