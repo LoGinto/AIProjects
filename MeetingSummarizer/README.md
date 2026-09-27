@@ -45,6 +45,23 @@ The download progress bars print in the **terminal**, not in the browser. The
 web UI just shows a spinner, so the first run looks frozen for a few minutes. It
 isn't.
 
+## Speaker amt
+
+If you know how many people are in the recording, type it into the **Speaker
+amt** field (or pass `--speakers N` on the command line). It's the cheapest
+accuracy win the app has:
+
+- **Acoustic speaker ID** stops estimating the number of voices and clusters to
+  exactly that many -- guessing the count wrong is where diarization usually
+  goes wrong.
+- **AI speaker ID** (the ChatGPT / local-model fallback) is told the exact
+  number of `[Speaker N]` labels it is allowed to use, instead of being asked to
+  work it out from the text.
+- `1` means a monologue: speaker ID is skipped entirely, which also skips a
+  model load.
+
+Leave it at `0` (or blank) to auto-detect, which is the previous behavior.
+
 ## Optional extras
 
 | What | Why | How |
@@ -77,7 +94,7 @@ CPU-only; install torch and torchaudio from the CUDA index on
 The pipeline also runs headless:
 
 ```bash
-venv/bin/python meeting_summarizer.py recording.mp4 --output-dir out --diarize
+venv/bin/python meeting_summarizer.py recording.mp4 --output-dir out --diarize --speakers 3
 ```
 
 `--asr-model auto` (the default) picks a Whisper size from detected VRAM.

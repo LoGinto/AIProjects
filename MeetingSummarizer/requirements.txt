@@ -27,6 +27,9 @@ ctranslate2==4.8.1        # faster-whisper's backend; wheels are Python-version 
 av==18.1.0                # bundles FFmpeg -- powers audio extraction, no system ffmpeg
 soundfile==0.14.0
 
+# The "Speaker amt" field passes num_speakers= into the diarization pipeline to
+# constrain clustering. That kwarg is a 4.x API -- on pyannote.audio 3.x the call
+# still runs but silently ignores it, so the field would appear to do nothing.
 pyannote.audio==4.0.7
 gradio==6.26.0
 openai==3.6.0

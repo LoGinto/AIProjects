@@ -10,7 +10,7 @@ from typing import Callable, List, Optional, Tuple
 
 # Default local model used both as the "llm" provider and as the fallback when
 # the OpenAI path is unavailable.
-DEFAULT_LLM_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+DEFAULT_LLM_MODEL = "qwen3:8b"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DIARIZATION_MODEL = "pyannote/speaker-diarization-3.1"
 # Pulled in by the pipeline above rather than loaded directly, but gated on its
@@ -219,9 +219,14 @@ def _read_waveform(wav_path: str):
     return torch.from_numpy(np.ascontiguousarray(data.T)), sample_rate
 
 
-def diarize(wav_path: str, hf_token: str) -> List[dict]:
+def diarize(wav_path: str, hf_token: str, num_speakers: Optional[int] = None) -> List[dict]:
     """Run speaker diarization and return raw segments:
     [{"start": float, "end": float, "speaker": "SPEAKER_00"}, ...]
+
+    `num_speakers`, when the user knows it, is passed to pyannote as a hard
+    constraint on the clustering step -- which is exactly where diarization
+    usually goes wrong. Telling it "there are 3 people" is far more reliable
+    than letting it estimate the count from the audio.
 
     Requires a Hugging Face token whose account has accepted the terms on BOTH
     gated repos this needs (free, one click each):
@@ -241,7 +246,7 @@ def diarize(wav_path: str, hf_token: str) -> List[dict]:
         os.environ["HF_TOKEN"] = hf_token
 
     try:
-        return _diarize_inner(wav_path, hf_token)
+        return _diarize_inner(wav_path, hf_token, num_speakers=num_speakers)
     finally:
         if prev_hf_token is None:
             os.environ.pop("HF_TOKEN", None)
@@ -249,7 +254,7 @@ def diarize(wav_path: str, hf_token: str) -> List[dict]:
             os.environ["HF_TOKEN"] = prev_hf_token
 
 
-def _diarize_inner(wav_path: str, hf_token: str) -> List[dict]:
+def _diarize_inner(wav_path: str, hf_token: str, num_speakers: Optional[int] = None) -> List[dict]:
     from pyannote.audio import Pipeline
 
     # pyannote/huggingface_hub renamed this kwarg: newer versions want `token=`,
@@ -277,7 +282,10 @@ def _diarize_inner(wav_path: str, hf_token: str) -> List[dict]:
         pass  # fine to run diarization on CPU too, just slower
 
     waveform, sample_rate = _read_waveform(wav_path)
-    diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate})
+    # Only pass num_speakers when we actually have one -- pyannote estimates the
+    # count itself when the kwarg is absent, and passing None is not the same.
+    constraint = {"num_speakers": num_speakers} if num_speakers else {}
+    diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate}, **constraint)
     return [
         {"start": turn.start, "end": turn.end, "speaker": speaker}
         for turn, _, speaker in diarization.itertracks(yield_label=True)
@@ -353,8 +361,39 @@ _DIARIZE_SYSTEM = (
 )
 
 
+def _diarize_system(num_speakers: Optional[int] = None) -> str:
+    """The diarization prompt, tightened when the user told us how many people
+    are in the recording.
+
+    The base prompt has to hedge ("most conversations have 2-6 speakers")
+    because it is guessing. A known count replaces that guesswork with a hard
+    number, which is the single biggest accuracy win available on this path.
+    """
+    if not num_speakers:
+        return _DIARIZE_SYSTEM
+    if num_speakers == 1:
+        return (
+            "You are a transcript diarization assistant. This recording has exactly ONE "
+            "speaker -- it is a monologue, lecture, solo narration, or ad read. Label "
+            "every turn [Speaker 1] and never introduce [Speaker 2] or higher, no matter "
+            "how much the topic or tone shifts.\n\n"
+            "Preserve the original wording exactly; only add the [Speaker 1] labels and "
+            "split into one turn per line. Output ONLY the labeled transcript, with no "
+            "preamble, commentary, or trailing notes."
+        )
+    return (
+        _DIARIZE_SYSTEM
+        + f"\n\nKNOWN SPEAKER COUNT: this recording has exactly {num_speakers} distinct "
+        f"speakers. This overrides your own estimate. Use ONLY the labels [Speaker 1] "
+        f"through [Speaker {num_speakers}] -- never [Speaker {num_speakers + 1}] or higher -- "
+        f"and try to use all {num_speakers} of them, since every one of those people does "
+        "speak at some point."
+    )
+
+
 def label_speakers_openai(transcript: str, model_name: str = DEFAULT_OPENAI_MODEL,
-                          api_key: Optional[str] = None) -> Tuple[str, int]:
+                          api_key: Optional[str] = None,
+                          num_speakers: Optional[int] = None) -> Tuple[str, int]:
     """Guess speakers from context using the OpenAI API and return
     (labeled_transcript, num_speakers).
 
@@ -400,31 +439,19 @@ def label_speakers_openai(transcript: str, model_name: str = DEFAULT_OPENAI_MODE
                 "Reuse those same numbers for the same people, and only add new numbers "
                 "for genuinely new voices. Continue labeling this next portion:\n\n" + chunk
             )
-        labeled_parts.append(call(_DIARIZE_SYSTEM, user))
+        labeled_parts.append(call(_diarize_system(num_speakers), user))
 
     labeled = "\n".join(labeled_parts).strip()
-    num_speakers = len(set(re.findall(r"\[Speaker (\d+)\]", labeled)))
-    return labeled, max(num_speakers, 1)
+    found = len(set(re.findall(r"\[Speaker (\d+)\]", labeled)))
+    return labeled, max(found, 1)
 
 
-def label_speakers_llm(transcript: str, model_name: str = DEFAULT_LLM_MODEL) -> Tuple[str, int]:
-    """Guess speakers from context using a LOCAL Hugging Face instruct model and
-    return (labeled_transcript, num_speakers).
+def label_speakers_llm(transcript: str, model_name: str = DEFAULT_LLM_MODEL,
+                       num_speakers: Optional[int] = None) -> Tuple[str, int]:
+    """Guess speakers from context using a local Ollama model."""
+    print(f"[2c/3] Guessing speakers from context with Ollama model '{model_name}'...")
 
-    This is the fully-offline version of contextual speaker ID: no OpenAI key,
-    no Hugging Face token, no audio model -- just the local LLM reading the
-    transcript. It's the least reliable of the three methods (small local models
-    follow the 'preserve wording, only add labels' instruction less faithfully
-    than gpt-4o, and can't hear voices at all), but it keeps speaker labelling
-    working with nothing but what's already installed. Raises on failure so the
-    caller can fall back to a plain transcript.
-    """
-    print(f"[2c/3] Guessing speakers from context with local model '{model_name}'...")
-
-    tokenizer, model, device = _load_llm(model_name)
-
-    # Smaller chunks than the OpenAI version: local models have tighter context
-    # and output budgets, and shorter chunks track speakers more reliably.
+    # Ollama keeps the model loaded locally; no Hugging Face model is loaded here.
     chunks = chunk_text(transcript, max_words=500)
 
     labeled_parts = []
@@ -441,25 +468,16 @@ def label_speakers_llm(transcript: str, model_name: str = DEFAULT_LLM_MODEL) -> 
                 "Reuse those same numbers for the same people, and only add new numbers "
                 "for genuinely new voices. Continue labeling this next portion:\n\n" + chunk
             )
-        # Output is roughly the input length plus the labels; budget accordingly.
+
         max_new = min(1536, int(len(chunk.split()) * 2) + 128)
         labeled_parts.append(
-            _llm_generate(tokenizer, model, device, _DIARIZE_SYSTEM, user, max_new_tokens=max_new)
+            _ollama_generate(_diarize_system(num_speakers), user,
+                             max_new_tokens=max_new, model_name=model_name)
         )
 
     labeled = "\n".join(labeled_parts).strip()
-    num_speakers = len(set(re.findall(r"\[Speaker (\d+)\]", labeled)))
-
-    # Drop the model before returning. Refcounting would free it at return
-    # anyway, but the summarizer loads a second copy of the *same* model moments
-    # later, and from_pretrained peaks at roughly twice a model's size while
-    # materializing weights. Releasing here keeps that peak from landing on top
-    # of a model we are already done with.
-    del tokenizer, model
-    _reclaim_memory(device)
-
-    return labeled, max(num_speakers, 1)
-
+    found = len(set(re.findall(r"\[Speaker (\d+)\]", labeled)))
+    return labeled, max(found, 1)
 
 def build_transcript(
     wav_path: str,
@@ -469,9 +487,15 @@ def build_transcript(
     openai_api_key: Optional[str] = None,
     openai_model: str = DEFAULT_OPENAI_MODEL,
     llm_model: str = DEFAULT_LLM_MODEL,
+    num_speakers: Optional[int] = None,
     warn: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, bool]:
     """Produce the transcript text, optionally with [Speaker N] labels.
+
+    `num_speakers` is how many people are in the recording, if the user knows.
+    It improves every method below -- it constrains pyannote's clustering and
+    replaces the "how many voices are there?" guess in the text-only prompts --
+    so it is threaded through all three. Leave it None to auto-detect.
 
     Speaker identification cascades through three methods, best-first, using
     whichever can actually run:
@@ -487,9 +511,27 @@ def build_transcript(
     `warn`.
     """
     warn = warn or (lambda msg: print(f"[warn] {msg}"))
+    # 0, None and anything nonsensical all mean "auto-detect" -- normalize here
+    # so none of the three methods below has to re-check it.
+    num_speakers = int(num_speakers) if num_speakers and int(num_speakers) > 0 else None
 
     if not diarize_speakers:
         return transcribe(wav_path, model_name=asr_model, force_cpu=True), False
+
+    if num_speakers == 1:
+        # The user told us it's a monologue, so there is nothing to separate.
+        # Skip straight to a plain transcript: it avoids loading the diarization
+        # model at all, and keeps the summarizer on its monologue prompts rather
+        # than the dialogue ones a uniform "[Speaker 1]" labelling would trigger.
+        print("[2b/3] Speaker amt is 1 -- single speaker, skipping speaker identification.")
+        return transcribe(wav_path, model_name=asr_model, force_cpu=True), False
+
+    # A stated count is also the plausibility ceiling for the text-only methods,
+    # replacing the generic guard. One extra label is tolerated: a transcript
+    # with a single stray "[Speaker 4]" in a 3-person meeting is still far more
+    # useful than one with no speaker labels at all, which is what rejecting it
+    # would leave us with.
+    speaker_ceiling = num_speakers + 1 if num_speakers else MAX_PLAUSIBLE_SPEAKERS
 
     # Transcribe once (with timestamps). Acoustic alignment needs the segments;
     # the contextual methods and the plain fallback use the joined text -- so we
@@ -504,11 +546,13 @@ def build_transcript(
         if key:
             try:
                 print("[2c/3] Falling back to contextual speaker ID (OpenAI)...")
-                labeled, n = label_speakers_openai(plain_transcript, model_name=openai_model, api_key=key)
-                if n > MAX_PLAUSIBLE_SPEAKERS:
+                labeled, n = label_speakers_openai(plain_transcript, model_name=openai_model,
+                                                   api_key=key, num_speakers=num_speakers)
+                if n > speaker_ceiling:
+                    expected = (f" (you said there are {num_speakers})" if num_speakers else
+                                " (likely over-splitting on short back-and-forth lines)")
                     warn(f"OpenAI's speaker guess produced an implausible {n} distinct "
-                         "speakers (likely over-splitting on short back-and-forth lines) "
-                         "-- trying the local LLM instead.")
+                         f"speakers{expected} -- trying the local LLM instead.")
                 elif n <= 1:
                     return plain_transcript, False
                 else:
@@ -518,8 +562,9 @@ def build_transcript(
                      "-- trying the local LLM instead.")
         # No key, OpenAI failed, or OpenAI's guess was implausible -> local LLM.
         try:
-            labeled, n = label_speakers_llm(plain_transcript, model_name=llm_model)
-            if n > MAX_PLAUSIBLE_SPEAKERS:
+            labeled, n = label_speakers_llm(plain_transcript, model_name=llm_model,
+                                            num_speakers=num_speakers)
+            if n > speaker_ceiling:
                 warn(f"The local model's speaker guess also produced an implausible "
                      f"{n} distinct speakers -- continuing without speaker labels.")
                 return None
@@ -532,8 +577,9 @@ def build_transcript(
     # --- 1. Acoustic (pyannote) ---
     if hf_token:
         try:
-            print("[2b/3] Identifying speakers (acoustic)...")
-            diar_segments = diarize(wav_path, hf_token=hf_token)
+            hint = f" (expecting {num_speakers})" if num_speakers else ""
+            print(f"[2b/3] Identifying speakers (acoustic){hint}...")
+            diar_segments = diarize(wav_path, hf_token=hf_token, num_speakers=num_speakers)
             labeled = _assign_speaker_labels(whisper_segments, diar_segments)
             return _merge_speaker_turns(labeled), True
         except Exception as e:
@@ -667,108 +713,66 @@ def _prompts_for(has_speakers: bool):
 
 
 # --------------------------------------------------------------------------- #
-# LLM summarizer (Hugging Face instruction-tuned model, local)
+# LLM summarizer (Ollama / Qwen3 8B, local)
 # --------------------------------------------------------------------------- #
-def _load_llm(model_name: str, force_cpu: bool = False):
-    """Load an instruction-tuned causal LM.
+def _ollama_generate(system: str, user: str, max_new_tokens: int, model_name: str = DEFAULT_LLM_MODEL) -> str:
+    """Generate text through the local Ollama HTTP API."""
+    import json
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
 
-    Tries GPU (float16) when available, falls back to CPU (bfloat16) if the
-    weights don't fit in VRAM -- a small GPU can't hold a multi-billion-param
-    model, so CPU is the expected path there.
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "stream": False,
+        "think": False,
+        "options": {
+            "temperature": 0,
+            "num_predict": max_new_tokens,
+        },
+    }
 
-    That fallback is bfloat16 rather than float32 because float32 doubles the
-    resident size (~6GB for a 1.5B model) and the OOM killer takes the process
-    out on a modest box. bfloat16 keeps float32's exponent range, so the
-    narrower mantissa costs a little precision but risks no overflow.
-    """
-    import torch
-    from transformers import AutoTokenizer, AutoModelForCausalLM
+    request = Request(
+        "http://127.0.0.1:11434/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    try:
+        with urlopen(request, timeout=600) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Ollama returned HTTP {e.code}: {body}") from e
+    except URLError as e:
+        raise RuntimeError(
+            "Could not connect to Ollama. Make sure Ollama is running and "
+            f"'{model_name}' has been pulled with: ollama pull {model_name}"
+        ) from e
 
-    want_gpu = torch.cuda.is_available() and not force_cpu
-    if want_gpu:
-        try:
-            model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float16)
-            model.to("cuda")
-            model.eval()
-            return tokenizer, model, "cuda"
-        except torch.OutOfMemoryError:
-            print("    Summarizer didn't fit in VRAM at load -- loading on CPU (slower).")
-            torch.cuda.empty_cache()
-
-    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16)
-    model.to("cpu")
-    model.eval()
-    return tokenizer, model, "cpu"
-
-
-def _reclaim_memory(device: str) -> None:
-    """Return freed model memory to the allocator now, not at the next GC pass.
-
-    Call this *after* the caller has deleted its own references to the model --
-    passing the model in wouldn't help, since deleting a parameter here leaves
-    the caller's reference alive and the weights allocated.
-    """
-    import gc
-
-    gc.collect()
-    if device == "cuda":
-        import torch
-        torch.cuda.empty_cache()
-
-
-def _llm_generate(tokenizer, model, device, system: str, user: str, max_new_tokens: int) -> str:
-    import torch
-
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
-    inputs = tokenizer.apply_chat_template(
-        messages,
-        add_generation_prompt=True,
-        return_tensors="pt",
-        return_dict=True,
-    ).to(device)
-
-    with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-        )
-
-    prompt_len = inputs["input_ids"].shape[-1]
-    generated = output[0][prompt_len:]
-    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+    content = result.get("message", {}).get("content", "").strip()
+    if not content:
+        raise RuntimeError(f"Ollama returned no text for model '{model_name}'.")
+    return content
 
 
 def summarize_llm(transcript: str, model_name: str = DEFAULT_LLM_MODEL, has_speakers: bool = False) -> str:
-    """Map-reduce summarization using a local Hugging Face instruct model."""
-    print(f"[3/3] Summarizing with HF model '{model_name}'...")
-    import torch
+    """Map-reduce summarization using a local Ollama model."""
+    print(f"[3/3] Summarizing with Ollama model '{model_name}'...")
 
     map_system, map_prompt, reduce_prompt = _prompts_for(has_speakers)
     chunks = _chunk_for(transcript, has_speakers, max_words=700)
     if not chunks:
         return ""
 
-    tokenizer, model, device = _load_llm(model_name)
-    state = {"tokenizer": tokenizer, "model": model, "device": device}
-
     def gen(system: str, user: str, max_new_tokens: int) -> str:
-        try:
-            return _llm_generate(state["tokenizer"], state["model"], state["device"],
-                                 system, user, max_new_tokens)
-        except torch.OutOfMemoryError:
-            if state["device"] == "cpu":
-                raise
-            print("    GPU ran out of memory mid-generation -- reloading on CPU (slower).")
-            torch.cuda.empty_cache()
-            t, m, d = _load_llm(model_name, force_cpu=True)
-            state.update(tokenizer=t, model=m, device=d)
-            return _llm_generate(t, m, d, system, user, max_new_tokens)
+        return _ollama_generate(
+            system, user, max_new_tokens=max_new_tokens, model_name=model_name
+        )
 
     partials = []
     for i, chunk in enumerate(chunks, 1):
@@ -909,7 +913,7 @@ def summarize(
 ) -> str:
     """Summarize a transcript.
 
-    provider="llm"    -> local HF instruct model (abstractive, recommended)
+    provider="llm"    -> local Ollama Qwen3 8B (abstractive, recommended)
     provider="openai" -> ChatGPT via the OpenAI API (optional; needs a key)
     provider="bart"   -> HF BART (extractive-leaning, lighter fallback)
 
@@ -918,7 +922,7 @@ def summarize(
     prompts that track who said what and pull out decisions/action items.
 
     If the OpenAI path can't run (no key, package missing, or the request
-    fails), this falls back to the local HF model and reports it via `warn`.
+    fails), this falls back to local Ollama Qwen3 8B and reports it via `warn`.
     """
     warn = warn or (lambda msg: print(f"[warn] {msg}"))
 
@@ -933,7 +937,7 @@ def summarize(
                                     api_key=key, has_speakers=has_speakers)
         except Exception as e:  # missing `openai` pkg, auth error, network, etc.
             warn(f"OpenAI summarization failed ({type(e).__name__}: {e}) -- falling back "
-                 f"to the local Hugging Face model ({DEFAULT_LLM_MODEL}).")
+                 f"to the local Ollama Qwen3 8B ({DEFAULT_LLM_MODEL}).")
             return summarize_llm(transcript, model_name=DEFAULT_LLM_MODEL, has_speakers=has_speakers)
 
     if provider == "llm":
@@ -951,7 +955,8 @@ def summarize(
 # --------------------------------------------------------------------------- #
 def run_pipeline(input_file: str, output_dir: str, asr_model: str, sum_model: str,
                  sum_provider: str, api_key: Optional[str] = None,
-                 diarize_speakers: bool = False, hf_token: Optional[str] = None):
+                 diarize_speakers: bool = False, hf_token: Optional[str] = None,
+                 num_speakers: Optional[int] = None):
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     stem = Path(input_file).stem
 
@@ -965,7 +970,7 @@ def run_pipeline(input_file: str, output_dir: str, asr_model: str, sum_model: st
     convert_to_wav(input_file, wav_path)
     transcript, has_speakers = build_transcript(
         wav_path, asr_model, diarize_speakers=diarize_speakers,
-        hf_token=hf_token, openai_api_key=api_key,
+        hf_token=hf_token, openai_api_key=api_key, num_speakers=num_speakers,
     )
     Path(transcript_path).write_text(transcript, encoding="utf-8")
     print(f"    -> transcript saved: {transcript_path}"
@@ -998,12 +1003,12 @@ def main():
         "--summary-provider",
         default="llm",
         choices=["llm", "openai", "bart"],
-        help="'llm' (local HF instruct), 'openai' (ChatGPT API), or 'bart' (light fallback).",
+        help="'llm' (local Ollama/Qwen), 'openai' (ChatGPT API), or 'bart' (light fallback).",
     )
     parser.add_argument(
         "--summary-model",
         default=None,
-        help="Model name. LLM: 'Qwen/Qwen2.5-1.5B-Instruct'. OpenAI: 'gpt-4o-mini'. BART: 'facebook/bart-large-cnn'.",
+        help="Model name. LLM: Ollama model such as 'qwen3:8b'. OpenAI: 'gpt-4o-mini'. BART: 'facebook/bart-large-cnn'.",
     )
     parser.add_argument(
         "--openai-api-key",
@@ -1016,6 +1021,15 @@ def main():
         help="Identify speakers in multi-person recordings. Tries acoustic (pyannote, "
              "needs --hf-token) first, then falls back to a ChatGPT guess if an OpenAI "
              "key is available, then to a plain transcript.",
+    )
+    parser.add_argument(
+        "--speakers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="How many people are in the recording, if you know. Constrains acoustic "
+             "diarization and is given to the contextual guesser as a hard count -- the "
+             "cheapest way to improve speaker accuracy. Omit to auto-detect. Used with --diarize.",
     )
     parser.add_argument(
         "--hf-token",
@@ -1040,9 +1054,14 @@ def main():
 
     hf_token = args.hf_token or os.environ.get("HF_READ_TOKEN")
 
+    if args.speakers is not None and args.speakers < 1:
+        print("Error: --speakers must be 1 or more (omit it to auto-detect).", file=sys.stderr)
+        sys.exit(1)
+
     run_pipeline(args.input_file, args.output_dir, args.asr_model, sum_model,
                  args.summary_provider, api_key=args.openai_api_key,
-                 diarize_speakers=args.diarize, hf_token=hf_token)
+                 diarize_speakers=args.diarize, hf_token=hf_token,
+                 num_speakers=args.speakers)
 
 
 if __name__ == "__main__":

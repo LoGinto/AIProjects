@@ -18,14 +18,12 @@ ASR_MODEL_CHOICES = [
 ]
 
 # Friendly label -> (provider, model_id).
-#   "llm"    = local HF instruct model (reasons about the argument; recommended)
+#   "llm"    = local Ollama Qwen3 8B (reasons about the argument; recommended)
 #   "openai" = ChatGPT via the OpenAI API (optional; needs a key -> falls back
-#              to the local HF model with a warning if the key is missing/fails)
+#              to local Ollama Qwen3 8B with a warning if the key is missing/fails)
 #   "bart"   = older extractive-leaning summarizer, lighter fallback
 SUMMARY_MODEL_CHOICES = {
-    "LLM · Qwen2.5-1.5B-Instruct (recommended, local)": ("llm", "Qwen/Qwen2.5-1.5B-Instruct"),
-    "LLM · Qwen2.5-3B-Instruct (better, needs more RAM)": ("llm", "Qwen/Qwen2.5-3B-Instruct"),
-    "LLM · Qwen2.5-0.5B-Instruct (fastest, lower quality)": ("llm", "Qwen/Qwen2.5-0.5B-Instruct"),
+    "LLM · Qwen3-8B (recommended, local Ollama)": ("llm", "qwen3:8b"),
     "ChatGPT · gpt-4o-mini (API, needs key)": ("openai", "gpt-4o-mini"),
     "ChatGPT · gpt-4o (API, needs key, higher quality)": ("openai", "gpt-4o"),
     "BART · facebook/bart-large-cnn (light fallback)": ("bart", "facebook/bart-large-cnn"),
@@ -46,14 +44,32 @@ def _openai_key_useful(summary_label: str, diarize_on: bool) -> bool:
     return _is_openai(summary_label) or diarize_on
 
 
+def _clean_speaker_amt(value):
+    """Normalize the 'Speaker amt' field to a positive int, or None for auto.
+
+    gr.Number hands back None for an empty box and a float otherwise; 0 is the
+    documented 'I don't know' value, so both collapse to auto-detect.
+    """
+    if value in (None, ""):
+        return None
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        raise gr.Error("Speaker amt must be a whole number (leave it blank or 0 to auto-detect).")
+    if n < 0:
+        raise gr.Error("Speaker amt can't be negative -- leave it blank or 0 to auto-detect.")
+    return n or None
+
+
 def process_meeting(file_path, asr_model, summary_label, api_key,
-                    diarize_speakers, hf_token, progress=gr.Progress()):
+                    diarize_speakers, speaker_amt, hf_token, progress=gr.Progress()):
     if file_path is None:
         raise gr.Error("Please select a file first.")
 
     provider, summary_model = SUMMARY_MODEL_CHOICES[summary_label]
     api_key = (api_key or "").strip() or None
     hf_token = (hf_token or "").strip() or (os.environ.get("HF_READ_TOKEN") or "").strip() or None
+    num_speakers = _clean_speaker_amt(speaker_amt) if diarize_speakers else None
 
     work_dir = tempfile.mkdtemp(prefix="meeting_")
     stem = Path(file_path).stem
@@ -88,7 +104,8 @@ def process_meeting(file_path, asr_model, summary_label, api_key,
     transcript, has_speakers = build_transcript(
         wav_path, resolved_asr_model,
         diarize_speakers=diarize_speakers,
-        hf_token=hf_token, openai_api_key=api_key, warn=warn,
+        hf_token=hf_token, openai_api_key=api_key, num_speakers=num_speakers,
+        warn=warn,
     )
 
     progress(0.75, desc=f"Summarizing with {summary_model} -- first run downloads the model; progress prints in the console")
@@ -106,6 +123,8 @@ def process_meeting(file_path, asr_model, summary_label, api_key,
     if asr_model == AUTO_LABEL:
         prefix_lines.append(f"[Transcribed with: {resolved_asr_model}]")
     prefix_lines.append(f"[Speaker labels: {'yes' if has_speakers else 'no'}]")
+    if num_speakers:
+        prefix_lines.append(f"[Speaker amt: {num_speakers} (as specified)]")
     for note in fallback_notes:
         prefix_lines.append(f"[⚠ {note}]")
     summary = "\n".join(prefix_lines) + "\n\n" + summary
@@ -125,7 +144,10 @@ def build_app():
             "free Hugging Face token). If that can't run, it guesses speakers from the "
             "transcript — via ChatGPT if you provide an OpenAI key, otherwise via the "
             "local model, fully offline. If none of that works it just skips speaker "
-            "labels. The app never breaks; it tells you what it did.*"
+            "labels. The app never breaks; it tells you what it did.*\n\n"
+            "*If you know how many people are in the recording, fill in **Speaker amt** — "
+            "every speaker-ID method gets noticeably more accurate when it doesn't have to "
+            "guess the number of voices.*"
         )
 
         with gr.Row():
@@ -149,6 +171,21 @@ def build_app():
                          "single-speaker recording.",
                 )
 
+                # Grouped with the HF token so everything speaker-related hides
+                # together when speaker ID is turned off.
+                with gr.Group(visible=True) as speaker_group:
+                    speaker_amt_input = gr.Number(
+                        label="Speaker amt",
+                        value=0,
+                        precision=0,
+                        minimum=0,
+                        step=1,
+                        info="How many people are in the recording, if you know. This is the "
+                             "single biggest accuracy win: it pins the acoustic model's "
+                             "clustering to that many voices, and tells the AI guesser exactly "
+                             "how many [Speaker N] labels it may use. Leave 0 to auto-detect.",
+                    )
+
                 # HF token drives the (preferred) acoustic method. Grouped with its
                 # help so both hide together when speaker ID is turned off.
                 with gr.Group(visible=True) as hf_token_group:
@@ -157,7 +194,7 @@ def build_app():
                         placeholder="hf_...  (or set the HF_READ_TOKEN environment variable)",
                         type="password",
                         info="Preferred method. If left blank, speaker ID falls back to "
-                             "ChatGPT (if an OpenAI key is set) or the local model (offline).",
+                             "ChatGPT (if an OpenAI key is set) or local Ollama Qwen3 8B (offline).",
                     )
                     with gr.Accordion("How do I get a Hugging Face token? (one-time setup)", open=False):
                         gr.Markdown(
@@ -176,7 +213,7 @@ def build_app():
 
                 summary_dropdown = gr.Dropdown(
                     choices=SUMMARY_LABELS,
-                    value=SUMMARY_LABELS[0],
+                    value="LLM · Qwen3-8B (recommended, local Ollama)",
                     label="Summarization model",
                 )
                 # Used by the ChatGPT summarizer AND as the speaker-ID fallback.
@@ -197,12 +234,13 @@ def build_app():
                     transcript_file = gr.File(label="Download transcript (.txt)")
                     summary_file = gr.File(label="Download summary (.txt)")
 
-        # HF token group shows only while speaker ID is on.
+        # Speaker amt + HF token groups show only while speaker ID is on.
         diarize_checkbox.change(
             fn=lambda d, s: (gr.update(visible=d),
+                             gr.update(visible=d),
                              gr.update(visible=_openai_key_useful(s, d))),
             inputs=[diarize_checkbox, summary_dropdown],
-            outputs=[hf_token_group, api_key_input],
+            outputs=[speaker_group, hf_token_group, api_key_input],
         )
         # OpenAI key shows for the ChatGPT summarizer or as the speaker-ID fallback.
         summary_dropdown.change(
@@ -214,7 +252,7 @@ def build_app():
         run_btn.click(
             fn=process_meeting,
             inputs=[file_input, asr_dropdown, summary_dropdown, api_key_input,
-                    diarize_checkbox, hf_token_input],
+                    diarize_checkbox, speaker_amt_input, hf_token_input],
             outputs=[summary_output, transcript_output, transcript_file, summary_file],
         )
 
@@ -243,7 +281,7 @@ def _print_env_var_status():
     print("   one to be set here and it says 'not set', it wasn't exported in THIS")
     print("   terminal session before launching, or a new terminal was opened since.)")
     print()
-    print("  Models download themselves on first use (~1-4 GB depending on your")
+    print("  The ASR/BART Hugging Face models download themselves on first use (~1-4 GB depending on your")
     print(f"  picks), into {_model_cache_dir()}")
     print("  There is no separate 'pull' step -- but the FIRST run can look frozen")
     print("  while it downloads. Download progress prints HERE, not in the browser.")
